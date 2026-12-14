@@ -1,0 +1,12 @@
+# Default to the JieLi pi32v2 target (requires the experimental pi32v2-rust /
+# pi32v2-llvm toolchain). Host-side verification overrides this explicitly:
+#
+#   cargo test   --lib --target $(rustc -vV | awk '/host:/ {print $2}')
+#   cargo clippy --all-targets --target $(rustc -vV | awk '/host:/ {print $2}')
+[build]
+target = "pi32v2-unknown-none"
+
+[target.pi32v2-unknown-none]
+rustflags = [
+    "-C", "llvm-args=-inline-minsize-hint-threshold=50",
+]

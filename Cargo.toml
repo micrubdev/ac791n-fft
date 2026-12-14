@@ -1,0 +1,34 @@
+[package]
+name = "ac791n-fft"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82" # f64 arithmetic in `const fn` (compile-time table generation)
+description = "Zero-allocation no_std 256-point Q1.31 FFT spectrum analyzer for the JieLi AC791N (pi32v2) dual-core SoC"
+license = "MIT OR Apache-2.0"
+categories = ["embedded", "no-std", "multimedia::audio"]
+keywords = ["fft", "spectrum", "fixed-point", "pi32v2", "jieli"]
+
+[dependencies]
+heapless = { version = "0.8", default-features = false }
+portable-atomic = { version = "1", default-features = false, optional = true }
+
+[features]
+default = []
+# Place hot FFT code in `.ram_code` and lookup tables in `.data` so CPU1 never
+# stalls on SPI-flash XIP cache misses inside the audio DMA interrupt.
+sram-sections = []
+# For targets whose rustc spec lacks native atomic CAS (heapless 0.8 hides
+# `spsc` there). Route atomics through `portable-atomic`; the final firmware
+# must then pick a backend, e.g. `portable-atomic/critical-section` with a
+# cross-core `critical-section` implementation (NOT `unsafe-assume-single-core`
+# on this dual-core part).
+portable-atomic = ["dep:portable-atomic", "heapless/portable-atomic"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
