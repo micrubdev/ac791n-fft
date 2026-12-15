@@ -198,9 +198,11 @@ pub fn fft_in_place(buf: &mut [Cplx32; N]) {
     }
 
     // Butterflies.
-    let mut half = 1usize;
-    while half < N {
-        let tw_step = N / (2 * half);
+    // Explicit shifts (not `N / (2 * half)`): avoids LLVM lowering the
+    // division through a count-trailing-zeros lookup table in `.rodata`.
+    for stage in 0..LOG2_N {
+        let half = 1usize << stage;
+        let tw_step = N >> (stage + 1);
         let mut start = 0;
         while start < N {
             for k in 0..half {
@@ -223,7 +225,6 @@ pub fn fft_in_place(buf: &mut [Cplx32; N]) {
             }
             start += 2 * half;
         }
-        half <<= 1;
     }
 }
 

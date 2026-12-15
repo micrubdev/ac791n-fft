@@ -42,11 +42,18 @@ const _: () = {
     }
 };
 
+/// Runtime copy of [`BAR_RANGES_16`]. A `static` (unlike a `const`) can be
+/// placed by `sram-sections`; otherwise the compiler emits the table as a
+/// `.rodata` constant pool in flash, which the audio ISR would read.
+#[cfg_attr(feature = "sram-sections", link_section = ".data")]
+static BAR_RANGES_RT: [(u8, u8); NUM_BARS] = BAR_RANGES_16;
+
 /// Magnitudes at or below this are treated as silence.
 pub const NOISE_FLOOR_MAG: u32 = 256;
 
 /// `round(256 * log2(1 + i/8))` for the 3 mantissa bits after the leading one.
-const LOG2_FRAC_8: [u16; 8] = [0, 44, 82, 117, 150, 180, 208, 233];
+#[cfg_attr(feature = "sram-sections", link_section = ".data")]
+static LOG2_FRAC_8: [u16; 8] = [0, 44, 82, 117, 150, 180, 208, 233];
 
 /// Default bottom of the displayed range, Q8.8 log2 (`2^17` → 0).
 ///
@@ -103,7 +110,7 @@ pub fn map_magnitudes_to_bars_range(
     span_q8: i32,
 ) -> SpectrumFrame {
     let mut frame = [0u8; NUM_BARS];
-    for (bar, &(lo, hi)) in frame.iter_mut().zip(BAR_RANGES_16.iter()) {
+    for (bar, &(lo, hi)) in frame.iter_mut().zip(BAR_RANGES_RT.iter()) {
         let peak = mags[lo as usize..hi as usize]
             .iter()
             .copied()
