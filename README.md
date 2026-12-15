@@ -289,3 +289,23 @@ cargo build --release --workspace                   # needs the pi32v2 toolchain
 
 A useful `no_std` smoke test without the `pi32v2` toolchain:
 `cargo build --release --workspace --target riscv32imac-unknown-none-elf`.
+
+### FM-1 UI regression test (`tools/fm1-sim/`)
+
+```sh
+tools/fm1-sim/run.sh /path/to/fm1_open        # Linux, needs gcc; ~4 s
+```
+
+This builds `fm1-spectrum` for the host and compiles fm1_open's
+browser-simulator sources natively with `-DFM1_HOST_TEST -DFM1_SPECTRUM`. It
+then drives the real UI headlessly. Real engine audio goes through
+`spectrum_tap_q23`, and the run navigates HOME → ACTIONS → SPECTRUM, plays a
+chord on track 1 and a note on track 2, then returns HOME. It checks that:
+
+* the bars are empty when silent;
+* they light up while notes play and decay after release;
+* HOME is pixel-identical after visiting the page.
+
+The script exits non-zero on any failure. Screenshots go to `target/fm1-sim/`
+(PNGs too if Pillow is installed). It doesn't need the JieLi or `pi32v2`
+toolchains.
