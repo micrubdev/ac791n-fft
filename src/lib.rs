@@ -259,6 +259,18 @@ mod tests {
     }
 
     #[test]
+    fn analyze_matches_accumulated_frame() {
+        let (mut tx, mut rx) = leaked_queue();
+        let pcm = sine(16.0, 12_000.0, N);
+        let mut an = SynthAnalyzer::new();
+        an.push_synth_block(&pcm, &mut tx);
+        let queued = rx.dequeue().unwrap();
+        let direct = SynthAnalyzer::new().analyze(pcm.as_slice().try_into().unwrap());
+        assert_eq!(queued, direct);
+        assert_bar8_dominates(&direct);
+    }
+
+    #[test]
     fn stereo_downmix_matches_mono() {
         let mono = sine(16.0, 2000.0, N);
         let stereo: Vec<i16> = mono.iter().flat_map(|&s| [s, s]).collect();

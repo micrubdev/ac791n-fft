@@ -7,86 +7,117 @@
 //! targets it links `std` so it can be unit-tested and linted on the host.
 #![cfg_attr(target_os = "none", no_std)]
 
-use ac791n_fft::{
-    split_spectrum_queue, SpectrumConsumer, SpectrumProducer, SynthAnalyzer, NUM_BARS,
-};
+use ac791n_fft::{SynthAnalyzer, N, NUM_BARS};
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Interior-mutable static. Each instance must only ever be touched from one
 /// execution context (audio ISR *or* control task), which the C side guarantees.
 struct Ctx<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Ctx<T> {}
 
-// Audio-ISR-owned state. PCM is static so the ISR never calls memset.
-static ANALYZER: Ctx<SynthAnalyzer> = Ctx(UnsafeCell::new(SynthAnalyzer::new()));
-static TX: Ctx<Option<SpectrumProducer>> = Ctx(UnsafeCell::new(None));
-static PCM: Ctx<[i16; 64]> = Ctx(UnsafeCell::new([0; 64]));
-// Control-task-owned state.
-static RX: Ctx<Option<SpectrumConsumer>> = Ctx(UnsafeCell::new(None));
+/// Audio-ISR-owned capture state: the slot being filled and the fill index.
+struct Capture {
+    slot: usize,
+    fill: usize,
+}
 
-/// Boot, before the audio interrupt is enabled. Returns 0 on success.
+// Two 256-sample mono windows. FULL[i] hands window i over:
+//   false: the ISR owns it and may write it;
+//   true:  it is complete and the control task owns it until it clears FULL[i].
+// Load/store only (no compare-and-swap), Release on hand-over, Acquire on take.
+static WINDOWS: Ctx<[[i16; N]; 2]> = Ctx(UnsafeCell::new([[0; N]; 2]));
+static FULL: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static CAPTURE: Ctx<Capture> = Ctx(UnsafeCell::new(Capture { slot: 0, fill: 0 }));
+static ENABLED: AtomicBool = AtomicBool::new(false);
+// Control-task-owned state: the FFT runs here, outside the audio interrupt.
+static ANALYZER: Ctx<SynthAnalyzer> = Ctx(UnsafeCell::new(SynthAnalyzer::new()));
+
+/// Boot, before the audio interrupt is enabled. Returns 0 on success,
+/// -1 if already initialized.
 #[no_mangle]
 pub extern "C" fn spectrum_init() -> i32 {
-    match split_spectrum_queue() {
-        Some((tx, rx)) => {
-            // SAFETY: audio ISR not running yet; nothing else holds these.
-            unsafe {
-                *TX.0.get() = Some(tx);
-                *RX.0.get() = Some(rx);
-            }
-            0
-        }
-        None => -1,
+    // Boot is single-context, so load-then-store cannot race.
+    if ENABLED.load(Ordering::Relaxed) {
+        return -1;
     }
+    ENABLED.store(true, Ordering::Release);
+    0
 }
 
 /// Audio ISR: `block` holds `words` interleaved stereo Q23 samples
 /// (FM1_BLOCK_WORDS after fm1_output_mix).
+///
+/// Only downmixes and copies (no FFT, ~a few cycles per frame), so it cannot
+/// eat into the next block's budget. Written as a leaf without panic paths:
+/// fm1_open's Test-Firmware rejects the image if it calls anything, because
+/// a callee could live in Flash and the audio IRQ runs during Flash writes.
+/// While both windows wait for the control task, new samples are dropped.
 ///
 /// # Safety
 /// `block` must be valid for `words` reads; audio ISR context only.
 #[no_mangle]
 #[link_section = ".volatile_ram_code"]
 pub unsafe extern "C" fn spectrum_tap_q23(block: *const i32, words: usize) {
-    // SAFETY: caller contract; TX/ANALYZER/PCM are only touched from this ISR.
-    let (block, tx, an, pcm) = unsafe {
-        (
-            core::slice::from_raw_parts(block, words),
-            &mut *TX.0.get(),
-            &mut *ANALYZER.0.get(),
-            &mut *PCM.0.get(),
-        )
-    };
-    let Some(tx) = tx.as_mut() else { return };
-    for chunk in block.chunks(pcm.len()) {
-        // Chunk length is even, so L/R pairs never straddle two chunks.
-        for (d, &s) in pcm.iter_mut().zip(chunk) {
-            *d = (s >> 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16; // Q23 -> i16
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: CAPTURE is only touched from this ISR. A window is only
+    // written while its FULL flag is false, i.e. while the ISR owns it.
+    let cap = unsafe { &mut *CAPTURE.0.get() };
+    let windows = WINDOWS.0.get();
+    let mut i = 0;
+    while i + 1 < words {
+        let slot = cap.slot & 1;
+        if FULL[slot].load(Ordering::Acquire) {
+            return; // control task is behind: drop the rest of this block
         }
-        an.push_stereo_interleaved(&pcm[..chunk.len()], tx);
+        // SAFETY: i + 1 < words; caller contract.
+        let (l, r) = unsafe { (*block.add(i), *block.add(i + 1)) };
+        // (L + R) / 2, Q23 -> i16 (>> 9 each, so the sum cannot overflow),
+        // saturated. max/min instead of clamp: no assertion path.
+        let mono = ((l >> 9) + (r >> 9))
+            .max(i16::MIN as i32)
+            .min(i16::MAX as i32);
+        // SAFETY: slot < 2 and fill & (N - 1) < N; the ISR owns this window.
+        unsafe { (*windows)[slot][cap.fill & (N - 1)] = mono as i16 };
+        cap.fill += 1;
+        if cap.fill >= N {
+            cap.fill = 0;
+            cap.slot = slot ^ 1;
+            FULL[slot].store(true, Ordering::Release); // hand over to spectrum_poll
+        }
+        i += 2;
     }
 }
 
-/// Control task: decay `bars` (NUM_BARS bytes) and merge any new frames.
-/// Returns the number of frames consumed.
+/// Control task: decay `bars` (NUM_BARS bytes), then run the FFT on every
+/// window the ISR has completed and merge it in by peak. Returns the number
+/// of windows analyzed (0..=2).
 ///
 /// # Safety
 /// `bars` must point to NUM_BARS writable bytes; control task only.
 #[no_mangle]
 pub unsafe extern "C" fn spectrum_poll(bars: *mut u8) -> u32 {
-    // SAFETY: caller contract; RX is only touched from the control task.
-    let (bars, rx) = unsafe {
+    // SAFETY: caller contract; ANALYZER is only touched from the control task.
+    let (bars, an) = unsafe {
         (
             core::slice::from_raw_parts_mut(bars, NUM_BARS),
-            &mut *RX.0.get(),
+            &mut *ANALYZER.0.get(),
         )
     };
     for b in bars.iter_mut() {
         *b = b.saturating_sub(8);
     }
-    let Some(rx) = rx.as_mut() else { return 0 };
     let mut n = 0;
-    while let Some(frame) = rx.dequeue() {
+    for (slot, full) in FULL.iter().enumerate() {
+        if !full.load(Ordering::Acquire) {
+            continue;
+        }
+        // SAFETY: FULL[slot] is set, so the ISR no longer writes this window.
+        let window = unsafe { &(*WINDOWS.0.get())[slot] };
+        let frame = an.analyze(window);
+        full.store(false, Ordering::Release); // hand back to the ISR
         for (b, &f) in bars.iter_mut().zip(frame.iter()) {
             *b = (*b).max(f);
         }
@@ -113,6 +144,11 @@ mod tests {
     fn init_tap_poll_end_to_end() {
         let mut bars = [0u8; NUM_BARS];
         // SAFETY: valid NUM_BARS buffer; nothing initialized yet.
+        assert_eq!(unsafe { spectrum_poll(bars.as_mut_ptr()) }, 0);
+
+        // Taps before init are ignored.
+        let silence = vec![0i32; BLOCK_WORDS * 4];
+        unsafe { spectrum_tap_q23(silence.as_ptr(), silence.len()) };
         assert_eq!(unsafe { spectrum_poll(bars.as_mut_ptr()) }, 0);
 
         assert_eq!(spectrum_init(), 0);
@@ -159,6 +195,18 @@ mod tests {
             i32::MIN,
         ]
         .repeat(BLOCK_WORDS / 4); // 2 blocks = 256 stereo frames = 1 FFT frame
+        unsafe { spectrum_tap_q23(hot.as_ptr(), hot.len()) };
+        assert_eq!(unsafe { spectrum_poll(bars.as_mut_ptr()) }, 1);
+        assert!(bars[13] > 240, "{bars:?}");
+
+        // Back-pressure: with both windows full the ISR drops samples instead
+        // of overwriting a window the control task may be reading; one poll
+        // analyzes both, after which capture resumes.
+        unsafe { spectrum_tap_q23(silence.as_ptr(), silence.len()) }; // 4 blocks = 2 windows
+        unsafe { spectrum_tap_q23(hot.as_ptr(), hot.len()) }; // dropped
+        bars = [0; NUM_BARS];
+        assert_eq!(unsafe { spectrum_poll(bars.as_mut_ptr()) }, 2);
+        assert_eq!(bars, [0; NUM_BARS], "dropped window leaked into the bars");
         unsafe { spectrum_tap_q23(hot.as_ptr(), hot.len()) };
         assert_eq!(unsafe { spectrum_poll(bars.as_mut_ptr()) }, 1);
         assert!(bars[13] > 240, "{bars:?}");

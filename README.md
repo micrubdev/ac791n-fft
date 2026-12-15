@@ -80,6 +80,11 @@ while let Some(frame) = rx.dequeue() {
 * The queue holds 3 frames. At 44.1 kHz a frame arrives every 5.8 ms, so a UI
   running at 30 Hz or faster sees nearly every frame.
 
+If the audio context can't afford the FFT (for example a tight audio
+interrupt), capture 256 mono samples there and call
+`SynthAnalyzer::analyze(&window)` from the UI context instead; it returns the
+`SpectrumFrame` directly. `fm1-spectrum` does exactly this.
+
 Lower-level building blocks are public too: `fft256::{load_pcm_windowed,
 fft_in_place, compute_magnitudes}`, `spectrum_map::{mag_to_db_u8,
 map_magnitudes_to_bars, BAR_RANGES_16}`.
@@ -90,8 +95,10 @@ The FM-1 firmware is a C SDK (`fm1_open`). It renders audio in a single audio
 interrupt, `fm1_audio_irq` in `app/board/audio.c`. Each block is 128
 interleaved stereo frames of Q23 audio in `int32_t` (`FM1_BLOCK_WORDS = 256`)
 at 44.1 kHz. The screen, `fm1_screen_*` at 240 × 240, may only be driven from
-the control task. On this firmware the SPSC queue therefore connects
-ISR → task, not CPU1 → CPU0. The queue works the same way either way.
+the control task. The interrupt has no time budget for an FFT, so on this
+firmware the work is split differently from the generic CPU1 → CPU0 design:
+the ISR only captures samples, and the FFT runs in the control task (see
+[`SynthAnalyzer::analyze`](src/analyzer.rs)). The SPSC queue isn't used.
 
 ### 1. FFI wrapper crate (`fm1-spectrum/`)
 
@@ -101,11 +108,22 @@ The workspace member [`fm1-spectrum`](fm1-spectrum/) wraps the analyzer in a
 
 | Function | Context | What it does |
 | --- | --- | --- |
-| `spectrum_init()` | boot, before the audio IRQ is enabled | splits the queue; 0 = OK, -1 = already done |
-| `spectrum_tap_q23(block, words)` | audio ISR | Q23 stereo → clamped `i16` → analyzer; placed in `.volatile_ram_code` |
-| `spectrum_poll(bars)` | control task | decays 16 bars by 8, merges new frames by peak; returns frames consumed |
+| `spectrum_init()` | boot, before the audio IRQ is enabled | enables capture; 0 = OK, -1 = already done |
+| `spectrum_tap_q23(block, words)` | audio ISR | downmixes Q23 stereo to saturated `i16` into one of two 256-sample windows; no FFT; placed in `.volatile_ram_code` |
+| `spectrum_poll(bars)` | control task | decays 16 bars by 8, runs the FFT on each completed window and merges it by peak; returns windows analyzed (0–2) |
 
-It enables `sram-sections` and builds with the workspace's release profile
+The two windows are handed over with one atomic flag each (load/store only,
+Release/Acquire, so no compare-and-swap is needed). The ISR writes a window
+only while its flag is clear; `spectrum_poll` reads it only while the flag is
+set. If both windows are waiting, the ISR drops samples instead of blocking.
+
+`spectrum_tap_q23` is written as a leaf without panic paths: a few dozen
+instructions and no calls (47 instructions on the RISC-V stand-in). The FFT,
+its tables and the 3 KiB analyzer state stay out of the interrupt, so the
+crate does **not** enable `sram-sections`: that code runs in the control task,
+from Flash like the rest of the UI.
+
+It builds with the workspace's release profile
 (`opt-level = "z"`, fat LTO, `panic = "abort"`). On `target_os = "none"` it is
 `no_std` and brings its own panic handler. On a hosted target it links `std`,
 so its end-to-end test runs on the host.
@@ -142,10 +160,11 @@ set, `Build.ps1` does the following:
 * compiles with `-DFM1_SPECTRUM` and adds the header directory to the include
   path;
 * links the archive inside the `--start-group` pair, before `libc.a`;
-* adds `*(.ram_code .ram_code.*)` to the generated linker script, next to
-  `.volatile_ram_code`, so it lands in `.ram0_data` (SRAM);
 * adds `spectrum_tap_q23` to the `$extra` list, so `Test-Firmware` fails the
   build if it isn't in SRAM;
+* has `Test-Firmware` disassemble `spectrum_tap_q23` and fail the build if it
+  contains any `call`, an indirect `goto rN`, or a `goto` that leaves the
+  function (see [section 4](#4-why-the-ram-placement-matters));
 * folds the archive's SHA-256 into the firmware build identity.
 
 `audio.c` then calls the two functions under `#ifdef FM1_SPECTRUM`:
@@ -153,9 +172,10 @@ set, `Build.ps1` does the following:
 * **Boot:** `spectrum_init()` in `fm1_audio_start()`, just before the audio IRQ
   is attached.
 * **Audio ISR:** `spectrum_tap_q23(rendered, FM1_BLOCK_WORDS)` in
-  `fm1_audio_irq()`, *after* the DMA commit. FFT time therefore can never
-  delay or drop the current block. `rendered` is already master-gained and
-  clipped to 24 bits, so `>> 8` maps it exactly onto `i16`.
+  `fm1_audio_irq()`, *after* the DMA commit. It only copies 128 frames, so it
+  can't delay this block or push the IRQ into the next one. `rendered` is
+  already master-gained and clipped to 24 bits; `(L >> 9) + (R >> 9)` maps the
+  stereo pair onto `i16`.
 
 ### 3. The SPECTRUM page (`app/screen.c`)
 
@@ -164,7 +184,8 @@ With `FM1_SPECTRUM` defined, the firmware adds a full-screen **SPECTRUM** page:
 * **Open it** from the last entry of the ACTIONS menu (SEQ+EDIT, or hold SEQ),
   then press SAVE.
 * **While it's open:** encoder 1 selects the track and the keys play it, so
-  you can watch what you play. HOME returns to the overview.
+  you can watch what you play. The other encoders do nothing on this page,
+  since it shows no controls. HOME returns to the overview.
 * **Layout:** 16 bars of 12 × 152 px with 0.2K / 3K / 16K+ axis labels. A bar
   turns amber at ≥ 240 of 255, which is near full scale.
 
@@ -172,8 +193,11 @@ How it fits the screen code:
 
 * It uses the screen's existing banded compositor. `draw()` calls
   `spectrum_poll()` once per ~33 ms animation frame and captures one snapshot.
-  `spectrum_draw()` repaints only bars whose height changed, using
-  `tile_cache`, so the LCD only gets the bands that changed.
+  `spectrum_draw()` keeps each bar's last height in `tile_cache` and marks
+  only the rows between the old and new bar top as dirty (the whole bar when
+  it changes colour), so usually only one or two LCD bands per bar are sent.
+* A `_Static_assert` requires `SPECTRUM_BARS == 16`, which the layout,
+  labels and `tile_cache` assume.
 * With `FM1_SPECTRUM` undefined (the default), none of this is compiled, and
   the device and browser-simulator builds are unchanged.
 
@@ -186,46 +210,41 @@ framebuffer. HOME was pixel-identical before and after visiting the page.
 ### 4. Why the RAM placement matters
 
 `fm1.h` requires that audio code and *everything it calls* is safe during
-Flash programming, which means it must run from RAM. With `sram-sections`:
+Flash programming, because `fm1_audio_irq` keeps running while Flash is
+written. Anything the ISR touches must therefore be in SRAM:
 
-| Section | Contents | FM-1 `sdk/config/linker.ld.in` |
-| --- | --- | --- |
-| `.data` | `TWIDDLES`, `HANN_WINDOW`, band and log tables | already in `.ram0_data` via `*(.data .data.*)` ✅ |
-| `.volatile_ram_code` | the FFI entry `spectrum_tap_q23` | already in `.ram0_data` ✅ |
-| `.ram_code` | crate functions that were not inlined | **not matched** ❌ |
+| What the ISR touches | Where |
+| --- | --- |
+| `spectrum_tap_q23` (code) | `.volatile_ram_code` → `.ram0_data` ✅ |
+| the two windows, flags and fill state | `.bss` / `.data` (RAM) ✅ |
+| the FFT, tables, analyzer state | **not touched by the ISR** (control task only) |
 
-The stock script has no rule for `.ram_code`, which is why `Build.ps1` injects
-one. Without it, the section would be an orphan, and `Test-Firmware` rejects
-unknown allocated sections. This was verified end to end with the JieLi
-toolchain, using a C stand-in archive in which a non-inlined `.ram_code`
-function was linked into SRAM. With `lto = "fat"`, the whole pipeline currently gets inlined into
-`spectrum_tap_q23` (about 1.4 KiB of code on the RISC-V stand-in), so
-`.ram_code` ends up empty. The rule is a safety net in case that ever
-changes.
+Placement alone isn't enough: a Flash-resident callee, such as a compiler
+helper, `memcpy` or a panic path, would break the guarantee while the entry
+point still passes the SRAM check. So `Test-Firmware` also proves the tap is a
+leaf by disassembling it. A direct call from SRAM into Flash doesn't even link
+on this toolchain (it's out of direct-call range); the disassembly check
+catches the rest, such as calls through a function pointer.
 
-**Check after linking** in `build/sdk.map`, or with `llvm-objdump -t sdk.elf`:
-* `spectrum_tap_q23`, `TWIDDLES` and `HANN_WINDOW` must sit in the RAM range
-  (`0x1c0xxxx`).
-* The ISR must not call into flash, with one known exception: the
-  `core::panicking` handlers, which only run if there is a bug.
-* Watch for `memcpy`, `memset` and 64-bit helpers such as `__muldi3` coming
-  from `libc.a`/`libcompiler_rt.a`. Whether `pi32v2` does `i64` multiply
-  natively hasn't been checked; if it doesn't, those helpers must also live
-  in RAM.
+This was verified with the JieLi toolchain using C stand-in archives: a leaf
+tap passes all firmware checks, and a tap that calls through a function
+pointer fails with `spectrum_tap_q23 must not call other code`.
 
 ### 5. Things to check on the first real build
 
 * **Duplicate symbols.** The Rust archive carries its own `compiler_builtins`.
   If `pi32v2-ld` reports duplicate symbols against `libcompiler_rt.a`, that's
   the cause.
-* **Timing.** The FFT runs on every second block, since 256 mono samples equal
-  2 × 128 frames. Because the tap runs after the commit, a slow FFT shows up
-  as the *next* IRQ arriving while this one is still running, which the ISR
-  counts as an overrun. Compare `fm1_audio_stats_read()` (`peak_ticks`,
-  `overruns`) with and without `FM1_SPECTRUM_DIR`.
-* **RAM.** About 3.1 KiB of analyzer state and 2 KiB of tables, plus the code,
-  come out of the runtime heap. The build checks that at least 48 KiB remains;
-  it is about 233 KiB today.
+* **Leaf check on the real archive.** The stand-ins pass; the Rust build must
+  too. If `Test-Firmware` reports a call in `spectrum_tap_q23`, look at the
+  named target (often a bounds-check panic or a 64-bit helper).
+* **Timing.** The ISR cost should be a small copy; compare
+  `fm1_audio_stats_read()` (`peak_ticks`, `overruns`) with and without
+  `FM1_SPECTRUM_DIR`. Each FFT now costs control-task time in
+  `spectrum_poll` (at most two per ~33 ms frame).
+* **RAM.** About 3.1 KiB of analyzer state plus 1 KiB of capture windows. The
+  tables and FFT code live in Flash. The build checks that at least 48 KiB of
+  heap remains; it is about 233 KiB today.
 
 ## Cargo features
 

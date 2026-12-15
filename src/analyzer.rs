@@ -89,13 +89,47 @@ impl SynthAnalyzer {
         }
     }
 
-    /// Window → FFT → magnitudes → bars for the accumulated frame.
+    /// Analyze one caller-supplied 256-sample mono frame (window → FFT →
+    /// magnitudes → bars), bypassing the internal accumulator.
+    ///
+    /// Use this when samples are captured in one context (e.g. an audio
+    /// interrupt that only copies them) and the FFT runs in another.
+    #[cfg_attr(feature = "sram-sections", link_section = ".ram_code")]
+    pub fn analyze(&mut self, pcm: &[i16; N]) -> SpectrumFrame {
+        analyze_frame(
+            pcm,
+            &mut self.fft_buf,
+            &mut self.mags,
+            self.floor_q8,
+            self.span_q8,
+        )
+    }
+
+    /// Analyze the accumulated frame.
     #[cfg_attr(feature = "sram-sections", link_section = ".ram_code")]
     fn process_frame(&mut self) -> SpectrumFrame {
-        load_pcm_windowed(&self.pcm_accum, &mut self.fft_buf);
-        fft_in_place(&mut self.fft_buf);
-        // Only bins 0..N/2 are kept (real input → conjugate-symmetric output).
-        compute_magnitudes(&self.fft_buf, &mut self.mags);
-        map_magnitudes_to_bars_range(&self.mags, self.floor_q8, self.span_q8)
+        analyze_frame(
+            &self.pcm_accum,
+            &mut self.fft_buf,
+            &mut self.mags,
+            self.floor_q8,
+            self.span_q8,
+        )
     }
+}
+
+/// Window → FFT → magnitudes → bars.
+#[cfg_attr(feature = "sram-sections", link_section = ".ram_code")]
+fn analyze_frame(
+    pcm: &[i16; N],
+    fft_buf: &mut [Cplx32; N],
+    mags: &mut [u32; N / 2],
+    floor_q8: i32,
+    span_q8: i32,
+) -> SpectrumFrame {
+    load_pcm_windowed(pcm, fft_buf);
+    fft_in_place(fft_buf);
+    // Only bins 0..N/2 are kept (real input → conjugate-symmetric output).
+    compute_magnitudes(fft_buf, mags);
+    map_magnitudes_to_bars_range(mags, floor_q8, span_q8)
 }

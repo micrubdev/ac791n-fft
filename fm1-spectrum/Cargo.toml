@@ -12,7 +12,9 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-ac791n-fft = { path = "..", features = ["sram-sections"] }
+# No `sram-sections`: the FFT runs in the control task (Flash is fine there);
+# only `spectrum_tap_q23` must be in SRAM, and it pins its own section.
+ac791n-fft = { path = ".." }
 
 # Release profile (opt-level "z", fat LTO, panic = "abort") comes from the
 # workspace root Cargo.toml; member profiles are ignored by Cargo.

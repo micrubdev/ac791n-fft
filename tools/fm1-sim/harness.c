@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "instrument.h" /* fm1_open app/: groove_get_view, groove_tempo_current */
+
 void sim_boot(unsigned clear);
 void sim_control(unsigned kind, unsigned index, int value);
 const float *sim_render(void);
@@ -72,6 +74,22 @@ static void check(int ok, const char *what, unsigned value)
     printf("%s %-44s (%u)\n", ok ? "PASS" : "FAIL", what, value);
     failures += !ok;
 }
+/* Song state the non-track encoders would edit on other pages. */
+struct song { uint8_t program[8], volume[8], modified[8]; uint16_t tempo[8]; unsigned bpm; };
+static struct song song_state(void)
+{
+    struct song s;
+    memset(&s, 0, sizeof s);
+    for (unsigned t = 0; t < 8; ++t) {
+        struct groove_view v;
+        memset(&v, 0, sizeof v);
+        groove_get_view(t, 0, &v);
+        s.program[t] = v.program; s.volume[t] = v.volume;
+        s.modified[t] = v.modified; s.tempo[t] = v.tempo;
+    }
+    s.bpm = groove_tempo_current();
+    return s;
+}
 static void hold_keys(const unsigned *keys, unsigned n, int down)
 {
     for (unsigned i = 0; i < n; ++i) sim_control(KEY, keys[i], down);
@@ -98,6 +116,12 @@ int main(int argc, char **argv)
     press(SAVE); run(20);
     shot("2_spectrum_idle", NULL);
     check(bar_pixels() == 0, "silent SPECTRUM page draws empty bars", bar_pixels());
+
+    /* View-only page: encoders 2..7 must not edit the song. */
+    struct song before = song_state();
+    for (unsigned e = 1; e < 7; ++e) { sim_control(ENCODER, e, 3); run(4); }
+    struct song after = song_state();
+    check(!memcmp(&before, &after, sizeof before), "other encoders leave the song untouched", after.bpm);
 
     hold_keys(chord, 3, 1); run(120);
     shot("3_spectrum_chord", NULL);
