@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.82"
 description = "C FFI staticlib exposing ac791n-fft to the M-VAVE FM-1 (fm1_open) firmware"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/micrubdev/ac791n-fft"
 publish = false
 
 [lib]

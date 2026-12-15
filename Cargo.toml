@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.82" # f64 arithmetic in `const fn` (compile-time table generation)
 description = "Zero-allocation no_std 256-point Q1.31 FFT spectrum analyzer for the JieLi AC791N (pi32v2) dual-core SoC"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/micrubdev/ac791n-fft"
 categories = ["embedded", "no-std", "multimedia::audio"]
 keywords = ["fft", "spectrum", "fixed-point", "pi32v2", "jieli"]
 
