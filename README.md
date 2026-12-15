@@ -117,54 +117,73 @@ cargo build --release -p fm1-spectrum   # → target/pi32v2-unknown-none/release
 If your `pi32v2` target spec doesn't set `target_os = "none"`, change the two
 `cfg(target_os = "none")` attributes in `fm1-spectrum/src/lib.rs` to match.
 
-### 2. C side
+### 2. Enable it in the firmware build
 
-Add `fm1-spectrum/include` to the include path and `#include "spectrum.h"`.
+`fm1_open` has an opt-in hook, in `app/board/audio.c` and `sdk/Build.ps1`.
+Build the Rust library, then point the firmware build at this checkout:
 
-**Boot.** Call `spectrum_init()` once, before the audio interrupt is enabled.
+```sh
+cargo build --release -p fm1-spectrum                 # in this repo
 
-**Audio ISR.** In `app/board/audio.c`, call the tap right after the block is
-finished:
+# Windows (cmd), from fm1_open:
+set FM1_SPECTRUM_DIR=C:\path\to\ac791n-fft
+build.bat
 
-```c
-    fm1_output_mix(rendered);
-    spectrum_tap_q23(rendered, FM1_BLOCK_WORDS);   /* <- add */
-    uint32_t flags = fm1_audio_irq_save();
+# Linux (PowerShell 7 + JieLi toolchain via Wine), from fm1_open:
+FM1_SPECTRUM_DIR=/path/to/ac791n-fft FM1_PI32_TOOLCHAIN=~/JL/pi32 \
+    pwsh -NoProfile -File sdk/Build.ps1               # or: -Spectrum <dir>
 ```
 
-At that point `rendered` is already master-gained and clipped to 24 bits, so
-`>> 8` maps it exactly onto `i16`.
+When `FM1_SPECTRUM_DIR` is unset, the firmware build is unchanged. When it is
+set, `Build.ps1` does the following:
 
-**Control task.** Call this from wherever your app refreshes the screen. It
-only redraws bars whose height changed:
+* stops with an error if `target/pi32v2-unknown-none/release/libfm1_spectrum.a`
+  or `fm1-spectrum/include/spectrum.h` is missing;
+* compiles with `-DFM1_SPECTRUM` and adds the header directory to the include
+  path;
+* links the archive inside the `--start-group` pair, before `libc.a`;
+* adds `*(.ram_code .ram_code.*)` to the generated linker script, next to
+  `.volatile_ram_code`, so it lands in `.ram0_data` (SRAM);
+* adds `spectrum_tap_q23` to the `$extra` list, so `Test-Firmware` fails the
+  build if it isn't in SRAM;
+* folds the archive's SHA-256 into the firmware build identity.
 
-```c
-#include "fm1.h"
-#include "spectrum.h"
+`audio.c` then calls the two functions under `#ifdef FM1_SPECTRUM`:
 
-#define BAR_W   (FM1_SCREEN_WIDTH / 16U)          /* 15 px */
-#define BAR_H   100U
-#define BAR_Y   (FM1_SCREEN_HEIGHT - BAR_H)
+* **Boot:** `spectrum_init()` in `fm1_audio_start()`, just before the audio IRQ
+  is attached.
+* **Audio ISR:** `spectrum_tap_q23(rendered, FM1_BLOCK_WORDS)` in
+  `fm1_audio_irq()`, *after* the DMA commit. FFT time therefore can never
+  delay or drop the current block. `rendered` is already master-gained and
+  clipped to 24 bits, so `>> 8` maps it exactly onto `i16`.
 
-void spectrum_draw(void)
-{
-    static uint8_t bars[16];
-    static uint8_t drawn[16];
-    spectrum_poll(bars);
-    for (unsigned i = 0; i < 16; ++i) {
-        unsigned h = (unsigned)bars[i] * BAR_H / 255U;
-        if (h == drawn[i]) continue;
-        fm1_screen_fill(i * BAR_W, BAR_Y, BAR_W - 1, BAR_H - h, 0x0000);  /* background */
-        fm1_screen_fill(i * BAR_W, BAR_Y + BAR_H - h, BAR_W - 1, h, 0x07E0); /* bar */
-        drawn[i] = (uint8_t)h;
-    }
-}
-```
+### 3. The SPECTRUM page (`app/screen.c`)
 
-`fm1_screen_fill` with a zero height is assumed to be a no-op. Guard it if
-the SDK doesn't treat it that way.
+With `FM1_SPECTRUM` defined, the firmware adds a full-screen **SPECTRUM** page:
 
-### 3. Linker script: keep ISR code in RAM
+* **Open it** from the last entry of the ACTIONS menu (SEQ+EDIT, or hold SEQ),
+  then press SAVE.
+* **While it's open:** encoder 1 selects the track and the keys play it, so
+  you can watch what you play. HOME returns to the overview.
+* **Layout:** 16 bars of 12 × 152 px with 0.2K / 3K / 16K+ axis labels. A bar
+  turns amber at ≥ 240 of 255, which is near full scale.
+
+How it fits the screen code:
+
+* It uses the screen's existing banded compositor. `draw()` calls
+  `spectrum_poll()` once per ~33 ms animation frame and captures one snapshot.
+  `spectrum_draw()` repaints only bars whose height changed, using
+  `tile_cache`, so the LCD only gets the bands that changed.
+* With `FM1_SPECTRUM` undefined (the default), none of this is compiled, and
+  the device and browser-simulator builds are unchanged.
+
+It was checked end to end by compiling the browser-simulator sources natively
+(`FM1_HOST_TEST`) together with the host build of `fm1-spectrum`. A headless
+run fed the real engine output through `spectrum_tap_q23`, navigated
+HOME → ACTIONS → SPECTRUM, played chords on tracks 1 and 2, and captured the
+framebuffer. HOME was pixel-identical before and after visiting the page.
+
+### 4. Why the RAM placement matters
 
 `fm1.h` requires that audio code and *everything it calls* is safe during
 Flash programming, which means it must run from RAM. With `sram-sections`:
@@ -175,18 +194,14 @@ Flash programming, which means it must run from RAM. With `sram-sections`:
 | `.volatile_ram_code` | the FFI entry `spectrum_tap_q23` | already in `.ram0_data` ✅ |
 | `.ram_code` | crate functions that were not inlined | **not matched** ❌ |
 
-Without a rule for `.ram_code`, the linker treats it as an orphan section and
-will most likely put it in flash next to `.text`. Add one line next to the
-existing rule:
-
-```diff
-         *(.volatile_ram_code .volatile_ram_code.*)
-+        *(.ram_code .ram_code.*)
-```
-
-With `lto = "fat"`, the whole pipeline currently gets inlined into
-`spectrum_tap_q23` (about 1.4 KiB of code on the RISC-V stand-in), so `.ram_code` ends up empty. The
-rule is a safety net in case that ever changes.
+The stock script has no rule for `.ram_code`, which is why `Build.ps1` injects
+one. Without it, the section would be an orphan, and `Test-Firmware` rejects
+unknown allocated sections. This was verified end to end with the JieLi
+toolchain, using a C stand-in archive in which a non-inlined `.ram_code`
+function was linked into SRAM. With `lto = "fat"`, the whole pipeline currently gets inlined into
+`spectrum_tap_q23` (about 1.4 KiB of code on the RISC-V stand-in), so
+`.ram_code` ends up empty. The rule is a safety net in case that ever
+changes.
 
 **Check after linking** in `build/sdk.map`, or with `llvm-objdump -t sdk.elf`:
 * `spectrum_tap_q23`, `TWIDDLES` and `HANN_WINDOW` must sit in the RAM range
@@ -198,17 +213,19 @@ rule is a safety net in case that ever changes.
   natively hasn't been checked; if it doesn't, those helpers must also live
   in RAM.
 
-### 4. Build script and timing
+### 5. Things to check on the first real build
 
-**Linking.** In `sdk/Build.ps1`, add `libfm1_spectrum.a` to `$link` next to
-`../../sdk/lib/libc.a` (inside the `--start-group/--end-group` pair). The Rust
-archive carries its own `compiler_builtins`. If `pi32v2-ld` reports duplicate
-symbols against `libcompiler_rt.a`, that's the cause.
-
-**Timing.** The FFT runs on every second block, since 256 mono samples equal
-2 × 128 frames. The ISR drops its output if it runs past 7/8 of a block
-(about 2.5 ms). Compare `fm1_audio_stats_read()` (`peak_ticks`, `overruns`)
-before and after adding the tap.
+* **Duplicate symbols.** The Rust archive carries its own `compiler_builtins`.
+  If `pi32v2-ld` reports duplicate symbols against `libcompiler_rt.a`, that's
+  the cause.
+* **Timing.** The FFT runs on every second block, since 256 mono samples equal
+  2 × 128 frames. Because the tap runs after the commit, a slow FFT shows up
+  as the *next* IRQ arriving while this one is still running, which the ISR
+  counts as an overrun. Compare `fm1_audio_stats_read()` (`peak_ticks`,
+  `overruns`) with and without `FM1_SPECTRUM_DIR`.
+* **RAM.** About 3.1 KiB of analyzer state and 2 KiB of tables, plus the code,
+  come out of the runtime heap. The build checks that at least 48 KiB remains;
+  it is about 233 KiB today.
 
 ## Cargo features
 
