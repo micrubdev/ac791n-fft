@@ -93,148 +93,33 @@ at 44.1 kHz. The screen, `fm1_screen_*` at 240 × 240, may only be driven from
 the control task. On this firmware the SPSC queue therefore connects
 ISR → task, not CPU1 → CPU0. The queue works the same way either way.
 
-### 1. Small FFI staticlib
+### 1. FFI wrapper crate (`fm1-spectrum/`)
 
-Build a wrapper crate as a `staticlib` with the same `pi32v2` toolchain. This
-exact code was compile-checked with `cargo build` and clippy
-(`-D warnings`) on a bare-metal 32-bit RISC-V stand-in target.
+The workspace member [`fm1-spectrum`](fm1-spectrum/) wraps the analyzer in a
+`staticlib` with three C functions. Their prototypes are in
+[`fm1-spectrum/include/spectrum.h`](fm1-spectrum/include/spectrum.h):
 
-`Cargo.toml`:
+| Function | Context | What it does |
+| --- | --- | --- |
+| `spectrum_init()` | boot, before the audio IRQ is enabled | splits the queue; 0 = OK, -1 = already done |
+| `spectrum_tap_q23(block, words)` | audio ISR | Q23 stereo → clamped `i16` → analyzer; placed in `.volatile_ram_code` |
+| `spectrum_poll(bars)` | control task | decays 16 bars by 8, merges new frames by peak; returns frames consumed |
 
-```toml
-[package]
-name = "fm1-spectrum"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["staticlib"]
-
-[dependencies]
-ac791n-fft = { path = "../ac791n-fft", features = ["sram-sections"] }
-
-[profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-```
-
-`src/lib.rs`:
-
-```rust
-#![no_std]
-
-use ac791n_fft::{
-    split_spectrum_queue, SpectrumConsumer, SpectrumProducer, SynthAnalyzer, NUM_BARS,
-};
-use core::cell::UnsafeCell;
-
-/// Interior-mutable static. Each instance must only ever be touched from one
-/// execution context (audio ISR *or* control task), which the C side guarantees.
-struct Ctx<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for Ctx<T> {}
-
-// Audio-ISR-owned state. PCM is static so the ISR never calls memset.
-static ANALYZER: Ctx<SynthAnalyzer> = Ctx(UnsafeCell::new(SynthAnalyzer::new()));
-static TX: Ctx<Option<SpectrumProducer>> = Ctx(UnsafeCell::new(None));
-static PCM: Ctx<[i16; 64]> = Ctx(UnsafeCell::new([0; 64]));
-// Control-task-owned state.
-static RX: Ctx<Option<SpectrumConsumer>> = Ctx(UnsafeCell::new(None));
-
-/// Boot, before the audio interrupt is enabled. Returns 0 on success.
-#[no_mangle]
-pub extern "C" fn spectrum_init() -> i32 {
-    match split_spectrum_queue() {
-        Some((tx, rx)) => {
-            // SAFETY: audio ISR not running yet; nothing else holds these.
-            unsafe {
-                *TX.0.get() = Some(tx);
-                *RX.0.get() = Some(rx);
-            }
-            0
-        }
-        None => -1,
-    }
-}
-
-/// Audio ISR: `block` holds `words` interleaved stereo Q23 samples
-/// (FM1_BLOCK_WORDS after fm1_output_mix).
-///
-/// # Safety
-/// `block` must be valid for `words` reads; audio ISR context only.
-#[no_mangle]
-#[link_section = ".volatile_ram_code"]
-pub unsafe extern "C" fn spectrum_tap_q23(block: *const i32, words: usize) {
-    // SAFETY: caller contract; TX/ANALYZER/PCM are only touched from this ISR.
-    let (block, tx, an, pcm) = unsafe {
-        (
-            core::slice::from_raw_parts(block, words),
-            &mut *TX.0.get(),
-            &mut *ANALYZER.0.get(),
-            &mut *PCM.0.get(),
-        )
-    };
-    let Some(tx) = tx.as_mut() else { return };
-    for chunk in block.chunks(pcm.len()) {
-        // Chunk length is even, so L/R pairs never straddle two chunks.
-        for (d, &s) in pcm.iter_mut().zip(chunk) {
-            *d = (s >> 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16; // Q23 -> i16
-        }
-        an.push_stereo_interleaved(&pcm[..chunk.len()], tx);
-    }
-}
-
-/// Control task: decay `bars` (NUM_BARS bytes) and merge any new frames.
-/// Returns the number of frames consumed.
-///
-/// # Safety
-/// `bars` must point to NUM_BARS writable bytes; control task only.
-#[no_mangle]
-pub unsafe extern "C" fn spectrum_poll(bars: *mut u8) -> u32 {
-    // SAFETY: caller contract; RX is only touched from the control task.
-    let (bars, rx) = unsafe {
-        (
-            core::slice::from_raw_parts_mut(bars, NUM_BARS),
-            &mut *RX.0.get(),
-        )
-    };
-    for b in bars.iter_mut() {
-        *b = b.saturating_sub(8);
-    }
-    let Some(rx) = rx.as_mut() else { return 0 };
-    let mut n = 0;
-    while let Some(frame) = rx.dequeue() {
-        for (b, &f) in bars.iter_mut().zip(frame.iter()) {
-            *b = (*b).max(f);
-        }
-        n += 1;
-    }
-    n
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
-}
-```
-
-Build it with:
+It enables `sram-sections` and builds with the workspace's release profile
+(`opt-level = "z"`, fat LTO, `panic = "abort"`). On `target_os = "none"` it is
+`no_std` and brings its own panic handler. On a hosted target it links `std`,
+so its end-to-end test runs on the host.
 
 ```sh
-cargo build --release --target pi32v2-unknown-none   # → target/.../libfm1_spectrum.a
+cargo build --release -p fm1-spectrum   # → target/pi32v2-unknown-none/release/libfm1_spectrum.a
 ```
+
+If your `pi32v2` target spec doesn't set `target_os = "none"`, change the two
+`cfg(target_os = "none")` attributes in `fm1-spectrum/src/lib.rs` to match.
 
 ### 2. C side
 
-```c
-/* spectrum.h */
-#include <stddef.h>
-#include <stdint.h>
-int      spectrum_init(void);
-void     spectrum_tap_q23(const int32_t *block, size_t words);  /* audio ISR only */
-uint32_t spectrum_poll(uint8_t bars[16]);                      /* control task only */
-```
+Add `fm1-spectrum/include` to the include path and `#include "spectrum.h"`.
 
 **Boot.** Call `spectrum_init()` once, before the audio interrupt is enabled.
 
@@ -315,7 +200,7 @@ rule is a safety net in case that ever changes.
 
 ### 4. Build script and timing
 
-**Linking.** In `sdk/Build.ps1`, add the archive to `$link` next to
+**Linking.** In `sdk/Build.ps1`, add `libfm1_spectrum.a` to `$link` next to
 `../../sdk/lib/libc.a` (inside the `--start-group/--end-group` pair). The Rust
 archive carries its own `compiler_builtins`. If `pi32v2-ld` reports duplicate
 symbols against `libcompiler_rt.a`, that's the cause.
@@ -372,17 +257,18 @@ parameters for manual use.
 
 ## Development
 
-`build.target` points at `pi32v2-unknown-none`, so host commands must name the
-host target explicitly:
+The repository is a Cargo workspace: the root package `ac791n-fft` (the
+default member) plus `fm1-spectrum/`. `build.target` points at
+`pi32v2-unknown-none`, so host commands must name the host target explicitly:
 
 ```sh
 HOST=$(rustc -vV | awk '/host:/ {print $2}')
-cargo test   --target $HOST                         # 14 unit tests + doctest
+cargo test   --workspace --target $HOST             # 14 unit + doctest + FFI end-to-end
 cargo test   --target $HOST --features sram-sections
-cargo clippy --target $HOST --all-targets -- -D warnings
-cargo fmt --check
-cargo build --release                               # needs the pi32v2 toolchain
+cargo clippy --workspace --all-targets --target $HOST -- -D warnings
+cargo fmt --all --check
+cargo build --release --workspace                   # needs the pi32v2 toolchain
 ```
 
 A useful `no_std` smoke test without the `pi32v2` toolchain:
-`cargo build --release --target riscv32imac-unknown-none-elf`.
+`cargo build --release --workspace --target riscv32imac-unknown-none-elf`.

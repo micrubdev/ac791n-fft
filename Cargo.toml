@@ -8,6 +8,12 @@ license = "MIT OR Apache-2.0"
 categories = ["embedded", "no-std", "multimedia::audio"]
 keywords = ["fft", "spectrum", "fixed-point", "pi32v2", "jieli"]
 
+[workspace]
+members = ["fm1-spectrum"]
+# Plain `cargo build/test/clippy` at the root only touch the core crate;
+# use `-p fm1-spectrum` or `--workspace` for the FFI wrapper.
+default-members = ["."]
+
 [dependencies]
 heapless = { version = "0.8", default-features = false }
 portable-atomic = { version = "1", default-features = false, optional = true }

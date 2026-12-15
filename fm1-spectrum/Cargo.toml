@@ -1,0 +1,17 @@
+[package]
+name = "fm1-spectrum"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "C FFI staticlib exposing ac791n-fft to the M-VAVE FM-1 (fm1_open) firmware"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ac791n-fft = { path = "..", features = ["sram-sections"] }
+
+# Release profile (opt-level "z", fat LTO, panic = "abort") comes from the
+# workspace root Cargo.toml; member profiles are ignored by Cargo.
