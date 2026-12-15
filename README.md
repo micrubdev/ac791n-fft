@@ -230,14 +230,44 @@ This was verified with the JieLi toolchain using C stand-in archives: a leaf
 tap passes all firmware checks, and a tap that calls through a function
 pointer fails with `spectrum_tap_q23 must not call other code`.
 
-### 5. Things to check on the first real build
+### 5. Building the real archive
 
-* **Duplicate symbols.** The Rust archive carries its own `compiler_builtins`.
-  If `pi32v2-ld` reports duplicate symbols against `libcompiler_rt.a`, that's
-  the cause.
-* **Leaf check on the real archive.** The stand-ins pass; the Rust build must
-  too. If `Test-Firmware` reports a call in `spectrum_tap_q23`, look at the
-  named target (often a bounds-check panic or a 64-bit helper).
+Verified with the prebuilt
+[`pi32v2-rust` 1.100.0-1](https://github.com/jvitkauskas/pi32v2-rust/releases/tag/pi32v2-1.100.0-1)
+release (rustc 1.100.0-nightly, pi32v2-llvm 23.1.6). It has no `cargo`; use any
+recent one with `RUSTC` pointing at the release. A static library needs no
+linker, so the separate `pi32v2-llvm` toolchain isn't required for this step.
+The Linux build needs glibc 2.39 or newer; on an older host, run it in a
+container:
+
+```sh
+TC=/path/to/pi32v2-rust-1.100.0-1-linux-x64
+docker run --rm -v "$TC:/pi32v2:ro" -v "$(rustup which cargo):/usr/local/bin/cargo:ro" \
+    -v "$PWD:/src" -w /src -e RUSTC=/pi32v2/bin/rustc ubuntu:24.04 bash -c \
+    'apt-get update -qq && apt-get install -y -qq gcc >/dev/null &&
+     cargo build --release -p fm1-spectrum --target pi32v2-unknown-none'
+```
+
+(`rustup which cargo` gives the real binary, not the rustup proxy; build scripts need the
+container's `gcc`.)
+
+Results with the FM-1 firmware (`fm1_open`, JieLi toolchain 2.5.3):
+
+* `Test-Firmware` passes, including the leaf check. `spectrum_tap_q23` is 39
+  instructions (114 bytes) in SRAM with no calls, and reads only `ENABLED`,
+  the window flags and `WINDOWS`, all in SRAM. `spectrum_poll` (848 bytes) and
+  the tables are in Flash, `ANALYZER` (3 KiB) in SRAM.
+* The app image grows by 6720 bytes (451776 → 458496).
+* **`compiler_builtins`.** Every Rust staticlib bundles it, and the prebuilt
+  one embeds LLVM 23 bitcode that JieLi's LLVM 4 linker plugin can't read
+  (`Producer: 'LLVM23.1.6' Reader: 'LLVM 4.0.1'`). Placed before `libc.a`, it
+  would also replace JieLi's helpers for the whole firmware. So `Build.ps1`
+  extracts the archive and links only the crate's own objects; JieLi's
+  `compiler-rt` serves any helper the crate needs. The crate currently needs
+  none: its object has no undefined symbols.
+
+### 6. Still to check on hardware
+
 * **Timing.** The ISR cost should be a small copy; compare
   `fm1_audio_stats_read()` (`peak_ticks`, `overruns`) with and without
   `FM1_SPECTRUM_DIR`. Each FFT now costs control-task time in
